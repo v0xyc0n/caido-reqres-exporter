@@ -6,13 +6,26 @@ export type Pair = {
 };
 
 export type Format = {
-  excludeHeaders: string[];
+  // Per-direction content toggles.
+  requestIncludeHeaders: boolean;
+  requestIncludeBody: boolean;
+  responseIncludeHeaders: boolean;
+  responseIncludeBody: boolean;
+
+  // Per-direction header exclusion (regex patterns, case-insensitive, matched
+  // against the whole header name). An empty list excludes nothing.
+  excludeRequestHeaders: string[];
+  excludeResponseHeaders: string[];
+
+  // Labels + separator.
   requestLabel: string;
   responseLabel: string;
   separator: string;
   showRequestLabel: boolean;
   showResponseLabel: boolean;
   showSeparator: boolean;
+
+  // Bundle decoration.
   showBundleHeader: boolean;
   showTimestamp: boolean;
   showNumbering: boolean;
@@ -20,14 +33,25 @@ export type Format = {
 
 export type Template = Format & { id: string; name: string };
 
+// Per-call overrides for processMessage, used by commands like "Copy Headers
+// Only" and "Copy Request + Response Headers". Fields set here override the
+// equivalent template fields for the duration of the call only.
 export type RenderOptions = {
-  headersOnly?: boolean;
+  requestIncludeHeaders?: boolean;
+  requestIncludeBody?: boolean;
+  responseIncludeHeaders?: boolean;
+  responseIncludeBody?: boolean;
 };
 
 const NO_RESPONSE_TEXT = "(no response captured)";
 
 export const DEFAULT_FORMAT: Format = {
-  excludeHeaders: [],
+  requestIncludeHeaders: true,
+  requestIncludeBody: true,
+  responseIncludeHeaders: true,
+  responseIncludeBody: true,
+  excludeRequestHeaders: [],
+  excludeResponseHeaders: [],
   requestLabel: "===== REQUEST =====",
   responseLabel: "===== RESPONSE =====",
   separator: "─".repeat(72),
@@ -52,7 +76,36 @@ export const INITIAL_TEMPLATES: Template[] = [
     showNumbering: false,
   },
   { ...DEFAULT_FORMAT, id: "full", name: "Full" },
+  {
+    ...DEFAULT_FORMAT,
+    id: "req-full-res-headers",
+    name: "Req Full · Res Headers",
+    responseIncludeBody: false,
+  },
+  {
+    ...DEFAULT_FORMAT,
+    id: "headers-only",
+    name: "Headers Only",
+    requestIncludeBody: false,
+    responseIncludeBody: false,
+  },
 ];
+
+// Migrate a legacy stored Format (v1.0 – v1.2) into the new shape. Old shape
+// had a single `excludeHeaders` list applied to both directions and no
+// per-direction include toggles; both are preserved when present.
+export function migrateFormat(raw: unknown): Format {
+  const r = (raw ?? {}) as Partial<Format> & { excludeHeaders?: string[] };
+  const legacyExcl = Array.isArray(r.excludeHeaders) ? r.excludeHeaders : [];
+  return {
+    ...DEFAULT_FORMAT,
+    ...r,
+    excludeRequestHeaders:
+      r.excludeRequestHeaders ?? legacyExcl ?? DEFAULT_FORMAT.excludeRequestHeaders,
+    excludeResponseHeaders:
+      r.excludeResponseHeaders ?? legacyExcl ?? DEFAULT_FORMAT.excludeResponseHeaders,
+  };
+}
 
 // ─── HTTP Message Processing ──────────────────────────────────────────────────
 
@@ -80,11 +133,33 @@ function headerValue(msg: Message, name: string): string | null {
   return null;
 }
 
+// Compile exclude patterns once. Each entry is treated as a case-insensitive
+// regex matched against the full header name (anchored). Invalid regex falls
+// back to a literal string match so a typo like "Co(okie" still excludes a
+// header named "Co(okie" rather than throwing.
+function compileExcludes(exclude: string[]): (name: string) => boolean {
+  const patterns = exclude
+    .map((e) => e.trim())
+    .filter(Boolean)
+    .map((e) => {
+      try {
+        return new RegExp(`^${e}$`, "i");
+      } catch {
+        const lit = e.toLowerCase();
+        return { test: (s: string) => s.toLowerCase() === lit } as RegExp;
+      }
+    });
+  if (patterns.length === 0) return () => false;
+  return (name: string) => patterns.some((p) => p.test(name));
+}
+
 function filterHeaders(msg: Message, exclude: string[]): string {
-  const excludeSet = new Set(exclude.map((h) => h.trim().toLowerCase()).filter(Boolean));
-  if (excludeSet.size === 0) return msg.head;
+  const shouldDrop = compileExcludes(exclude);
   const [startLine, ...headers] = msg.head.split(msg.eol);
-  const kept = headers.filter((line) => !excludeSet.has(headerName(line) ?? ""));
+  const kept = headers.filter((line) => {
+    const name = headerName(line);
+    return name === null || !shouldDrop(name);
+  });
   return [startLine, ...kept].join(msg.eol);
 }
 
@@ -172,15 +247,71 @@ function renderBody(msg: Message): string {
   return prettyJson(msg.body);
 }
 
-export function processMessage(raw: string, format: Format, headersOnly: boolean): string {
+type MessageOptions = {
+  excludeHeaders: string[];
+  includeHeaders: boolean;
+  includeBody: boolean;
+};
+
+// Returns the formatted message. Returns null when both headers and body are
+// excluded, so callers can skip the section entirely.
+export function processMessage(raw: string, opts: MessageOptions): string | null {
+  if (!opts.includeHeaders && !opts.includeBody) return null;
+
   const msg = splitMessage(raw);
-  if (!msg) return raw.trimEnd();
-  const head = filterHeaders(msg, format.excludeHeaders);
-  if (headersOnly || msg.body.trim() === "") return head;
+  if (!msg) {
+    // Can't parse — return as-is when anything was requested, else null.
+    return raw.trimEnd();
+  }
+
+  const head = opts.includeHeaders ? filterHeaders(msg, opts.excludeHeaders) : "";
+  const hasBody = msg.body.trim() !== "";
+  const wantBody = opts.includeBody && hasBody;
+
+  if (opts.includeHeaders && !wantBody) return head;
+  if (!opts.includeHeaders && wantBody) return renderBody(msg).trimEnd();
+  if (!opts.includeHeaders && !wantBody) return head; // never-both edge: empty
   return head + msg.eol + msg.eol + renderBody(msg).trimEnd();
 }
 
 // ─── Output ───────────────────────────────────────────────────────────────────
+
+// Section header for a pair inside a multi-pair bundle. The host and query are
+// dropped on purpose — they already appear in the request's first line below.
+function pairSectionHeader(pair: Pair, index: number, total: number): string {
+  const pathOnly = pair.path.split("?")[0] || pair.path;
+  return `[${index + 1}/${total}] ${pathOnly}`;
+}
+
+function resolveRequestOptions(format: Format, opts: RenderOptions): MessageOptions {
+  return {
+    excludeHeaders: format.excludeRequestHeaders,
+    includeHeaders: opts.requestIncludeHeaders ?? format.requestIncludeHeaders,
+    includeBody: opts.requestIncludeBody ?? format.requestIncludeBody,
+  };
+}
+
+function resolveResponseOptions(format: Format, opts: RenderOptions): MessageOptions {
+  return {
+    excludeHeaders: format.excludeResponseHeaders,
+    includeHeaders: opts.responseIncludeHeaders ?? format.responseIncludeHeaders,
+    includeBody: opts.responseIncludeBody ?? format.responseIncludeBody,
+  };
+}
+
+// Append a parenthesised mode suffix to a label when only part of the message
+// is being printed. Keeps any trailing ===== decoration intact, so
+// "===== REQUEST =====" becomes "===== REQUEST (headers only) =====".
+function annotateLabel(base: string, includeHeaders: boolean, includeBody: boolean): string {
+  if (includeHeaders && includeBody) return base;
+  const suffix = includeHeaders ? "headers only" : includeBody ? "body only" : "empty";
+  const trailing = base.match(/\s*=+\s*$/);
+  if (trailing) {
+    const stem = base.slice(0, base.length - trailing[0].length).replace(/\s+$/, "");
+    return `${stem} (${suffix})${trailing[0].replace(/^\s*/, " ")}`;
+  }
+  return `${base} (${suffix})`;
+}
 
 function formatPair(
   pair: Pair,
@@ -189,23 +320,36 @@ function formatPair(
   index: number,
   total: number
 ): string {
-  const headersOnly = opts.headersOnly ?? false;
   const separator = format.showSeparator && format.separator ? format.separator : null;
   const lines: string[] = [];
 
   if (separator) lines.push(separator);
   if (format.showNumbering && total > 1) {
-    lines.push(`[${index + 1}/${total}] ${pair.host}${pair.path}`);
+    lines.push(pairSectionHeader(pair, index, total));
     if (separator) lines.push(separator);
   }
 
-  if (format.showRequestLabel && format.requestLabel) lines.push(format.requestLabel);
-  lines.push(processMessage(pair.requestRaw, format, headersOnly));
-  lines.push("");
-  if (format.showResponseLabel && format.responseLabel) lines.push(format.responseLabel);
-  lines.push(
-    pair.responseRaw ? processMessage(pair.responseRaw, format, headersOnly) : NO_RESPONSE_TEXT
-  );
+  const reqOpts = resolveRequestOptions(format, opts);
+  const resOpts = resolveResponseOptions(format, opts);
+  const reqText = processMessage(pair.requestRaw, reqOpts);
+  const resText = pair.responseRaw ? processMessage(pair.responseRaw, resOpts) : NO_RESPONSE_TEXT;
+
+  if (reqText !== null) {
+    if (format.showRequestLabel && format.requestLabel) {
+      lines.push(annotateLabel(format.requestLabel, reqOpts.includeHeaders, reqOpts.includeBody));
+    }
+    lines.push(reqText);
+  }
+  if (resText !== null) {
+    if (reqText !== null) lines.push("");
+    if (format.showResponseLabel && format.responseLabel) {
+      const resLabel = pair.responseRaw
+        ? annotateLabel(format.responseLabel, resOpts.includeHeaders, resOpts.includeBody)
+        : format.responseLabel;
+      lines.push(resLabel);
+    }
+    lines.push(resText);
+  }
 
   return lines.join("\n");
 }
@@ -235,12 +379,22 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+// Short timestamp for filenames: YYYY-MM-DD_HH-MM-SS, no milliseconds.
+function shortTimestamp(): string {
+  return new Date().toISOString().replace("T", "_").replace(/\.\d+Z$/, "").replace(/:/g, "-");
+}
+
+function safeChunk(s: string, max: number): string {
+  return s.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, max);
+}
+
+// One filename per pair: <host>_<path>_<timestamp>.txt
 export function makeFilenames(pairs: Pair[]): string[] {
-  const ts = new Date().toISOString().replace("T", "_").replace(/[:.]/g, "-").replace("Z", "");
+  const ts = shortTimestamp();
   const used = new Set<string>();
   return pairs.map((pair) => {
-    const safeHost = pair.host.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const safePath = pair.path.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 60);
+    const safeHost = safeChunk(pair.host, 80);
+    const safePath = safeChunk(pair.path, 60);
     const base = `${safeHost}_${safePath}_${ts}`;
     let name = `${base}.txt`;
     for (let n = 2; used.has(name); n++) name = `${base}_${n}.txt`;
@@ -249,24 +403,42 @@ export function makeFilenames(pairs: Pair[]): string[] {
   });
 }
 
+// Single filename for a combined bundle: ReqRes-<N>-<host>-<timestamp>.txt
+// Host is taken from the first pair; "+N" appended when pairs span more hosts.
+export function makeCombinedFilename(pairs: Pair[]): string {
+  const ts = shortTimestamp();
+  if (pairs.length === 0) return `ReqRes-0-${ts}.txt`;
+  const hosts = new Set(pairs.map((p) => p.host));
+  const firstHost = safeChunk(pairs[0].host, 60);
+  const hostPart = hosts.size > 1 ? `${firstHost}+${hosts.size - 1}` : firstHost;
+  return `ReqRes-${pairs.length}-${hostPart}-${ts}.txt`;
+}
+
 export function templateSummary(format: Format): string {
   const parts: string[] = [];
-  if (format.excludeHeaders.length > 0) {
-    parts.push(`Excludes: ${format.excludeHeaders.join(", ")}`);
-  }
 
-  const features: string[] = [];
-  if (format.showRequestLabel || format.showResponseLabel) features.push("request/response labels");
-  if (format.showSeparator) features.push("separator");
-  if (format.showBundleHeader) features.push("bundle header");
-  if (format.showTimestamp) features.push("timestamp");
-  if (format.showNumbering) features.push("numbering");
+  const reqMode = describeDirection(format.requestIncludeHeaders, format.requestIncludeBody);
+  const resMode = describeDirection(format.responseIncludeHeaders, format.responseIncludeBody);
+  parts.push(`req: ${reqMode} · res: ${resMode}`);
 
-  if (features.length === 0) {
-    parts.push("No decoration, complete request/response");
-  } else {
-    const desc = [...features, "complete request/response"].join(", ");
-    parts.push(desc.charAt(0).toUpperCase() + desc.slice(1));
-  }
+  const exclCount =
+    format.excludeRequestHeaders.length + format.excludeResponseHeaders.length;
+  if (exclCount > 0) parts.push(`${exclCount} hdr excl`);
+
+  const deco: string[] = [];
+  if (format.showRequestLabel || format.showResponseLabel) deco.push("labels");
+  if (format.showSeparator) deco.push("separator");
+  if (format.showBundleHeader) deco.push("header");
+  if (format.showTimestamp) deco.push("timestamp");
+  if (format.showNumbering) deco.push("numbering");
+  if (deco.length > 0) parts.push(deco.join("+"));
+
   return parts.join(" · ");
+}
+
+function describeDirection(h: boolean, b: boolean): string {
+  if (h && b) return "full";
+  if (h) return "headers";
+  if (b) return "body";
+  return "off";
 }
