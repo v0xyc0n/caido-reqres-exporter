@@ -8,17 +8,20 @@ import {
   byteSize,
   formatBundle,
   formatBytes,
+  makeCombinedFilename,
   makeFilenames,
+  migrateFormat,
   templateSummary,
   type Format,
   type Pair,
   type RenderOptions,
   type Template,
 } from "./format";
-import { mapWithLimit } from "./util";
+import { copyToClipboard, mapWithLimit } from "./util";
 
 type StorageData = {
   outputDir: string;
+  saveAsSingleFile: boolean;
   defaultTemplate: Format;
   templates: Template[];
 };
@@ -56,6 +59,7 @@ const CSS = {
 function freshStorage(): StorageData {
   return {
     outputDir: "",
+    saveAsSingleFile: true,
     defaultTemplate: { ...DEFAULT_FORMAT },
     templates: INITIAL_TEMPLATES.map((t) => ({ ...t })),
   };
@@ -67,12 +71,21 @@ function loadStorage(sdk: Caido<API>): StorageData {
   if (typeof raw === "string") return { ...freshStorage(), outputDir: raw };
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return freshStorage();
 
-  const data = raw as unknown as Partial<StorageData>;
+  const data = raw as unknown as Partial<StorageData> & { saveAsSingleFile?: boolean };
   return {
     outputDir: data.outputDir ?? "",
-    defaultTemplate: { ...DEFAULT_FORMAT, ...data.defaultTemplate },
+    // Default true so first upgrade users get the new one-combined-file behaviour.
+    saveAsSingleFile: data.saveAsSingleFile ?? true,
+    defaultTemplate: migrateFormat(data.defaultTemplate),
     templates: Array.isArray(data.templates)
-      ? data.templates.map((t) => ({ ...DEFAULT_FORMAT, ...t }))
+      ? data.templates.map((t) => {
+          const anyT = t as unknown as { id?: unknown; name?: unknown };
+          return {
+            ...migrateFormat(t),
+            id: typeof anyT.id === "string" ? anyT.id : crypto.randomUUID(),
+            name: typeof anyT.name === "string" ? anyT.name : "Untitled",
+          } as Template;
+        })
       : INITIAL_TEMPLATES.map((t) => ({ ...t })),
   };
 }
@@ -218,6 +231,7 @@ function mkSectionLabel(text: string): HTMLDivElement {
 
 function mkCollapsible(title: string, extraSummaryCss = ""): HTMLDetailsElement {
   const details = document.createElement("details");
+  details.open = true;
   const summary = document.createElement("summary");
   summary.textContent = title;
   summary.style.cssText =
@@ -250,11 +264,20 @@ function flashStatus(el: HTMLSpanElement, msg: string, ok: boolean): void {
 
 function mkChip(text: string, onRemove: () => void): HTMLElement {
   const chip = document.createElement("span");
-  chip.style.cssText = `display:inline-flex;align-items:center;gap:4px;padding:2px 8px;font-size:13px;border:1px solid ${COLOR.border};border-radius:12px;background:${COLOR.bgInset};color:${COLOR.fg};`;
+  chip.style.cssText = `display:inline-flex;align-items:center;gap:6px;padding:2px 4px 2px 10px;font-size:13px;border:1px solid ${COLOR.border};border-radius:12px;background:${COLOR.bgInset};color:${COLOR.fg};`;
   chip.appendChild(document.createTextNode(text));
   const x = document.createElement("span");
   x.textContent = "×";
-  x.style.cssText = `cursor:pointer;color:${COLOR.fgSubtle};font-size:15px;line-height:1;`;
+  x.title = "Remove";
+  x.style.cssText = `cursor:pointer;color:${COLOR.fg};font-size:16px;line-height:1;padding:0 6px;border-radius:50%;`;
+  x.addEventListener("mouseenter", () => {
+    x.style.background = COLOR.danger;
+    x.style.color = COLOR.bg;
+  });
+  x.addEventListener("mouseleave", () => {
+    x.style.background = "transparent";
+    x.style.color = COLOR.fg;
+  });
   x.addEventListener("click", onRemove);
   chip.appendChild(x);
   return chip;
@@ -272,48 +295,47 @@ function mkIconBtn(iconClass: string, title: string): HTMLElement {
 
 // ─── Format Editor ────────────────────────────────────────────────────────────
 
-function buildFormatFields(format: Format): {
-  container: HTMLElement;
-  getValues: () => Format;
-} {
-  let excluded = [...format.excludeHeaders];
+// Builds a chip-list editor for one exclude-headers array. Each chip is one
+// regex pattern (case-insensitive, anchored on the full header name).
+function buildExcludeList(
+  initial: string[],
+  placeholder: string
+): { container: HTMLElement; getValues: () => string[] } {
+  let items = [...initial];
   const container = document.createElement("div");
 
-  // Exclude headers
-  container.appendChild(mkSectionLabel("Exclude Headers"));
-
   const chipBox = document.createElement("div");
-  chipBox.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;min-height:24px;";
+  chipBox.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;min-height:22px;";
 
-  function renderChips() {
+  const renderChips = () => {
     chipBox.replaceChildren();
-    if (excluded.length === 0) {
+    if (items.length === 0) {
       const none = document.createElement("span");
       none.textContent = "(none)";
-      none.style.cssText = `font-size:13px;color:${COLOR.fgSubtle};font-style:italic;`;
+      none.style.cssText = `font-size:12px;color:${COLOR.fgSubtle};font-style:italic;`;
       chipBox.appendChild(none);
       return;
     }
-    for (const hdr of excluded) {
+    for (const hdr of items) {
       chipBox.appendChild(
         mkChip(hdr, () => {
-          excluded = excluded.filter((h) => h !== hdr);
+          items = items.filter((h) => h !== hdr);
           renderChips();
         })
       );
     }
-  }
+  };
   container.appendChild(chipBox);
 
   const addRow = document.createElement("div");
-  addRow.style.cssText = "display:flex;gap:6px;margin-bottom:16px;";
-  const addInput = mkInput("", "Header name");
+  addRow.style.cssText = "display:flex;gap:6px;margin-bottom:12px;";
+  const addInput = mkInput("", placeholder);
   addInput.style.flex = "1";
   const addBtn = mkBtn("+", CSS.BTN_NEUTRAL + "padding:6px 14px;");
   const doAdd = () => {
-    const name = addInput.value.trim();
-    if (name && !excluded.some((h) => h.toLowerCase() === name.toLowerCase())) {
-      excluded.push(name);
+    const raw = addInput.value.trim();
+    if (raw && !items.some((h) => h.toLowerCase() === raw.toLowerCase())) {
+      items.push(raw);
       renderChips();
     }
     addInput.value = "";
@@ -330,8 +352,58 @@ function buildFormatFields(format: Format): {
   container.appendChild(addRow);
   renderChips();
 
+  return { container, getValues: () => [...items] };
+}
+
+// Build the paired include-headers / include-body checkboxes for one direction.
+function buildDirectionToggles(
+  includeHeaders: boolean,
+  includeBody: boolean
+): { container: HTMLElement; getValues: () => { headers: boolean; body: boolean } } {
+  const row = document.createElement("div");
+  row.style.cssText = "display:flex;gap:18px;margin-bottom:8px;";
+  const h = mkCheck("Headers", includeHeaders);
+  const b = mkCheck("Body", includeBody);
+  h.wrap.style.marginBottom = "0";
+  b.wrap.style.marginBottom = "0";
+  row.append(h.wrap, b.wrap);
+  return {
+    container: row,
+    getValues: () => ({ headers: h.input.checked, body: b.input.checked }),
+  };
+}
+
+function buildFormatFields(format: Format): {
+  container: HTMLElement;
+  getValues: () => Format;
+} {
+  const container = document.createElement("div");
+
+  // Request block
+  container.appendChild(mkSectionLabel("Request"));
+  const reqToggles = buildDirectionToggles(format.requestIncludeHeaders, format.requestIncludeBody);
+  container.appendChild(reqToggles.container);
+  const reqExcl = buildExcludeList(
+    format.excludeRequestHeaders,
+    "Header name or /regex/ (case-insensitive)"
+  );
+  container.appendChild(reqExcl.container);
+
+  // Response block
+  container.appendChild(mkSectionLabel("Response"));
+  const resToggles = buildDirectionToggles(
+    format.responseIncludeHeaders,
+    format.responseIncludeBody
+  );
+  container.appendChild(resToggles.container);
+  const resExcl = buildExcludeList(
+    format.excludeResponseHeaders,
+    "Header name or /regex/ (case-insensitive)"
+  );
+  container.appendChild(resExcl.container);
+
   // Format (collapsed)
-  const formatDetails = mkCollapsible("Format");
+  const formatDetails = mkCollapsible("Labels & separator");
   container.appendChild(formatDetails);
 
   function mkToggleInput(label: string, checked: boolean, value: string) {
@@ -368,7 +440,7 @@ function buildFormatFields(format: Format): {
   const sep = mkToggleInput("Separator", format.showSeparator, format.separator);
 
   // Options (collapsed)
-  const optDetails = mkCollapsible("Options", "margin-top:8px;");
+  const optDetails = mkCollapsible("Decoration", "margin-top:8px;");
   optDetails.style.marginBottom = "16px";
   container.appendChild(optDetails);
 
@@ -382,18 +454,27 @@ function buildFormatFields(format: Format): {
 
   return {
     container,
-    getValues: () => ({
-      excludeHeaders: [...excluded],
-      requestLabel: reqLabel.input.value,
-      responseLabel: respLabel.input.value,
-      separator: sep.input.value,
-      showRequestLabel: reqLabel.checkbox.checked,
-      showResponseLabel: respLabel.checkbox.checked,
-      showSeparator: sep.checkbox.checked,
-      showBundleHeader: bundleCheck.input.checked,
-      showTimestamp: timestampCheck.input.checked,
-      showNumbering: numberingCheck.input.checked,
-    }),
+    getValues: () => {
+      const req = reqToggles.getValues();
+      const res = resToggles.getValues();
+      return {
+        requestIncludeHeaders: req.headers,
+        requestIncludeBody: req.body,
+        responseIncludeHeaders: res.headers,
+        responseIncludeBody: res.body,
+        excludeRequestHeaders: reqExcl.getValues(),
+        excludeResponseHeaders: resExcl.getValues(),
+        requestLabel: reqLabel.input.value,
+        responseLabel: respLabel.input.value,
+        separator: sep.input.value,
+        showRequestLabel: reqLabel.checkbox.checked,
+        showResponseLabel: respLabel.checkbox.checked,
+        showSeparator: sep.checkbox.checked,
+        showBundleHeader: bundleCheck.input.checked,
+        showTimestamp: timestampCheck.input.checked,
+        showNumbering: numberingCheck.input.checked,
+      };
+    },
   };
 }
 
@@ -401,20 +482,27 @@ function buildFormatFields(format: Format): {
 
 function buildOutputDirSection(sdk: Caido<API>): HTMLElement {
   const section = document.createElement("div");
-  section.appendChild(mkHeading("Output Directory"));
+  section.appendChild(mkHeading("Save to File"));
 
   const input = mkInput("", "e.g. /Users/you/Downloads");
   section.appendChild(input);
   section.appendChild(mkHint("Files will be saved to this directory."));
 
-  const { outputDir } = loadStorage(sdk);
-  if (outputDir) {
-    input.value = outputDir;
+  const stored = loadStorage(sdk);
+  if (stored.outputDir) {
+    input.value = stored.outputDir;
   } else {
     sdk.backend.getDefaultDir().then((dir: string) => {
       if (!input.value) input.value = dir;
     });
   }
+
+  const singleFileCheck = mkCheck(
+    "Save all selected to a single file (uncheck for one file per request)",
+    stored.saveAsSingleFile
+  );
+  singleFileCheck.wrap.style.marginTop = "10px";
+  section.appendChild(singleFileCheck.wrap);
 
   section.appendChild(
     mkStatusRow("Save", async (status) => {
@@ -422,6 +510,7 @@ function buildOutputDirSection(sdk: Caido<API>): HTMLElement {
       if (!dir) return flashStatus(status, "Please enter a directory.", false);
       const s = loadStorage(sdk);
       s.outputDir = dir;
+      s.saveAsSingleFile = singleFileCheck.input.checked;
       await persistStorage(sdk, s);
       flashStatus(status, "Saved!", true);
     })
@@ -695,7 +784,7 @@ async function cmdCopy(
     }
     const text = formatBundle(pairs, format, opts);
     if (!confirmLargeOutput(byteSize(text))) return;
-    await navigator.clipboard.writeText(text);
+    await copyToClipboard(text);
     const msg =
       pairs.length === 1 ? "Copied to clipboard!" : `Copied ${pairs.length} requests to clipboard!`;
     sdk.window.showToast(msg, { variant: "success" });
@@ -707,7 +796,8 @@ async function cmdCopy(
 async function cmdSave(sdk: Caido<API>, context: CommandContext, format: Format): Promise<void> {
   if (!confirmManyRequests(sdk, context)) return;
   try {
-    const dir = loadStorage(sdk).outputDir || (await sdk.backend.getDefaultDir());
+    const storage = loadStorage(sdk);
+    const dir = storage.outputDir || (await sdk.backend.getDefaultDir());
 
     const pairs = await pairsFromContext(sdk, context);
     if (pairs.length === 0) {
@@ -715,11 +805,19 @@ async function cmdSave(sdk: Caido<API>, context: CommandContext, format: Format)
       return;
     }
 
-    const names = makeFilenames(pairs);
-    const files = pairs.map((pair, i) => ({
-      name: names[i],
-      content: formatBundle([pair], format),
-    }));
+    // Single-request saves always produce a single file — the "single-file"
+    // setting only differs when more than one pair is selected.
+    const combined = storage.saveAsSingleFile && pairs.length > 1;
+    const files = combined
+      ? [{ name: makeCombinedFilename(pairs), content: formatBundle(pairs, format) }]
+      : (() => {
+          const names = makeFilenames(pairs);
+          return pairs.map((pair, i) => ({
+            name: names[i],
+            content: formatBundle([pair], format),
+          }));
+        })();
+
     if (!confirmLargeOutput(files.reduce((sum, f) => sum + byteSize(f.content), 0))) return;
 
     const result = await sdk.backend.saveFiles(dir, files);
@@ -728,14 +826,23 @@ async function cmdSave(sdk: Caido<API>, context: CommandContext, format: Format)
       return;
     }
 
-    const msg = pairs.length === 1 ? `Saved 1 file to ${dir}` : `Saved ${pairs.length} files to ${dir}`;
+    const msg = combined
+      ? `Saved ${pairs.length} requests to 1 file in ${dir}`
+      : pairs.length === 1
+        ? `Saved 1 file to ${dir}`
+        : `Saved ${pairs.length} files to ${dir}`;
     sdk.window.showToast(msg, { variant: "success", duration: 5000 });
   } catch (err) {
     sdk.window.showToast(`Save failed: ${err}`, { variant: "error" });
   }
 }
 
-function cmdCopyWithTemplate(sdk: Caido<API>, context: CommandContext): Promise<void> | void {
+function withTemplate(
+  sdk: Caido<API>,
+  context: CommandContext,
+  dialogTitle: string,
+  run: (template: Template) => Promise<void> | void
+): Promise<void> | void {
   const { templates } = loadStorage(sdk);
   if (templates.length === 0) {
     sdk.window.showToast("No templates configured. Add one in ReqRes Exporter settings.", {
@@ -743,7 +850,7 @@ function cmdCopyWithTemplate(sdk: Caido<API>, context: CommandContext): Promise<
     });
     return;
   }
-  if (templates.length === 1) return cmdCopy(sdk, context, templates[0]);
+  if (templates.length === 1) return run(templates[0]);
 
   const dialog = sdk.window.showDialog(
     {
@@ -752,12 +859,20 @@ function cmdCopyWithTemplate(sdk: Caido<API>, context: CommandContext): Promise<
       events: {
         select: (...args: unknown[]) => {
           dialog.close();
-          cmdCopy(sdk, context, args[0] as Template);
+          run(args[0] as Template);
         },
       },
     },
-    { title: "Select Template", modal: true }
+    { title: dialogTitle, modal: true }
   );
+}
+
+function cmdCopyWithTemplate(sdk: Caido<API>, context: CommandContext): Promise<void> | void {
+  return withTemplate(sdk, context, "Copy — select template", (t) => cmdCopy(sdk, context, t));
+}
+
+function cmdSaveWithTemplate(sdk: Caido<API>, context: CommandContext): Promise<void> | void {
+  return withTemplate(sdk, context, "Save — select template", (t) => cmdSave(sdk, context, t));
 }
 
 // ─── Entry Point ──────────────────────────────────────────────────────────────
@@ -798,11 +913,23 @@ export function init(sdk: Caido<API>): void {
       run: (ctx) => cmdCopy(sdk, ctx, defaultFormat()),
     },
     {
+      id: "copy-req-full-res-headers",
+      name: "Copy Req + Res Headers",
+      icon: "fas fa-list-ul",
+      menus: ALL_MENUS,
+      run: (ctx) =>
+        cmdCopy(sdk, ctx, defaultFormat(), { responseIncludeBody: false }),
+    },
+    {
       id: "copy-headers-only",
       name: "Copy Headers Only",
       icon: "fas fa-heading",
       menus: ALL_MENUS,
-      run: (ctx) => cmdCopy(sdk, ctx, defaultFormat(), { headersOnly: true }),
+      run: (ctx) =>
+        cmdCopy(sdk, ctx, defaultFormat(), {
+          requestIncludeBody: false,
+          responseIncludeBody: false,
+        }),
     },
     {
       id: "copy-with-template",
@@ -818,6 +945,13 @@ export function init(sdk: Caido<API>): void {
       menus: ALL_MENUS,
       run: (ctx) => cmdSave(sdk, ctx, defaultFormat()),
     },
+    {
+      id: "save-with-template",
+      name: "Save with Template",
+      icon: "fas fa-file-export",
+      menus: ALL_MENUS,
+      run: (ctx) => cmdSaveWithTemplate(sdk, ctx),
+    },
   ];
 
   for (const cmd of commands) {
@@ -827,7 +961,9 @@ export function init(sdk: Caido<API>): void {
     }
   }
 
-  // Registered after the command: Caido ignores a shortcut for an unknown
+  // Registered after the commands: Caido ignores a shortcut for an unknown
   // command id. It only sets a default — an existing user binding is kept.
-  sdk.shortcuts.register("copy-reqres", [primaryModifier(), "Shift", "C"]);
+  const mod = primaryModifier();
+  sdk.shortcuts.register("copy-reqres", [mod, "Shift", "C"]);
+  sdk.shortcuts.register("copy-req-full-res-headers", [mod, "Shift", "H"]);
 }
